@@ -844,6 +844,97 @@ EOF
     not_called "sudo dnf upgrade -y"
 }
 
+# Vorschau, bei der keine Paketquelle erreichbar ist (DNS gestört), gekürzt aus einer echten dnf5-Ausgabe
+write_dnf_preview_dns_failure() {
+    export MOCK_DNF_PREVIEW_OUTPUT="$BATS_TEST_TMPDIR/dnf-preview.txt"
+    export MOCK_DNF_PREVIEW_RC=1
+    cat > "$MOCK_DNF_PREVIEW_OUTPUT" <<'EOF'
+Updating and loading repositories:
+ Fedora 45 - x86_64 - Updates           ???% |   0.0   B/s |  -1.0   B |  ?
+>>> Curl error (6): Could not resolve hostname for https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64 [Could not resolve host: mirrors.fedoraproject.org] - https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64
+>>> Download failed: Curl error (6): Could not resolve hostname for https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64 [Could not resolve host: mirrors.fedoraproject.org],Cannot prepare internal mirrorlist: Parse error at line: 1 (Document is empty
+)
+ RPM Fusion for Fedora 45 - Free        ???% |   0.0   B/s |  -1.0   B |  ?
+>>> Curl error (6): Could not resolve hostname for https://mirrors.rpmfusion.org/metalink?repo=free-fedora-45&arch=x86_64 [Could not resolve host: mirrors.rpmfusion.org] - https://mirrors.rpmfusion.org/metalink?repo=free-fedora-45&arch=x86_64
+ google-chrome                          ???% |   0.0   B/s |  -1.0   B |  ?
+>>> Curl error (6): Could not resolve hostname for https://dl.google.com/linux/chrome/rpm/stable/x86_64/repodata/repomd.xml [Could not resolve host: dl.google.com] - https://dl.google.com/linux/chrome/rpm/stable/x86_64/repodata/repomd.xml
+>>> Usable URL not found
+ Brave Browser                          ???% |   0.0   B/s |  -1.0   B |  ?
+>>> Curl error (6): Could not resolve hostname for https://brave-browser-rpm-release.s3.brave.com/x86_64/repodata/repomd.xml [Could not resolve host: brave-browser-rpm-release.s3.brave.com] - https://brave-browser-rpm-release.s3.brave.com/x86_64/repodata/repomd.xml
+ Docker CE Stable - x86_64              ???% |   0.0   B/s |  -1.0   B |  ?
+>>> Curl error (6): Could not resolve hostname for https://download.docker.com/linux/fedora/45/x86_64/stable/repodata/repomd.xml [Could not resolve host: download.docker.com] - https://download.docker.com/linux/fedora/45/x86_64/stable/repodata/repomd.xml
+Failed to download metadata (metalink: "https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64") for repository "updates": Download failed: Curl error (6): Could not resolve hostname for https://mirrors.fedoraproject.org/metalink?repo=updates-released-f45&arch=x86_64 [Could not resolve host: mirrors.fedoraproject.org]
+EOF
+}
+
+# Ersetzt 'sleep' für die Wartezeiten der Vorabprüfung: protokolliert den Aufruf und führt <body> aus. Das 'sleep 50'
+# des sudo-Keepalive läuft weiter echt, sonst liefe dessen Schleife ohne Pause.
+mock_sleep() {
+    rm -f "$MOCKBIN/sleep"
+    mock sleep "[[ \"\$1\" == 50 ]] && exec '$(command -v sleep)' \"\$@\"
+${1:-exit 0}"
+}
+
+@test "Vorabprüfung: nicht erreichbare Paketquellen sind kein kritischer Befund und werden verständlich gemeldet" {
+    write_dnf_preview_dns_failure
+    mock_sleep
+    mock flatpak
+    run_script --autoremove
+    [ "$status" -eq 1 ]
+    # Zwei weitere Versuche nach kurzer Wartezeit
+    called "sleep 10"
+    called "sleep 30"
+    [ "$(grep -c -- '^dnf upgrade .*--assumeno' "$CALLS")" -eq 3 ]
+    [[ "$output" == *"Paketquellen nicht erreichbar (Namensauflösung fehlgeschlagen). Neuer Versuch in 10 s (Versuch 2 von 3)"* ]]
+    # Keine Rückfrage und keine Warnung vor Systemschäden, die Curl-Fehler werden nicht ausgegeben
+    [[ "$output" != *"kritische Punkte"* ]]
+    [[ "$output" != *"Trotzdem mit dem DNF-Update fortfahren"* ]]
+    [[ "$output" != *"Keine Rückfrage möglich"* ]]
+    [[ "$output" != *"Curl error"* ]]
+    [[ "$output" == *"Die Paketquellen waren nicht erreichbar, die Namensauflösung (DNS) ist fehlgeschlagen für: mirrors.fedoraproject.org, mirrors.rpmfusion.org, dl.google.com, brave-browser-rpm-release.s3.brave.com und 1 weitere. Das DNF-Update entfällt, am System wurde nichts verändert."* ]]
+    # Abschlussmeldung nennt die Ursache statt kritischer Befunde
+    [[ "$output" == *"Update mit Teilfehlern abgeschlossen (DNF-Paketquellen nicht erreichbar)"* ]]
+    [[ "$output" == *"Das DNF-Update wurde nicht ausgeführt: Die Paketquellen waren nicht erreichbar"* ]]
+    [[ "$output" == *"getent hosts mirrors.fedoraproject.org"* ]]
+    [[ "$output" != *"wegen kritischer Befunde"* ]]
+    not_called "sudo dnf upgrade -y"
+    not_called "autoremove -y"
+    called "flatpak update --system -y"
+}
+
+@test "Vorabprüfung: --yes führt bei nicht erreichbaren Paketquellen kein DNF-Update aus" {
+    write_dnf_preview_dns_failure
+    mock_sleep
+    run_script --yes
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Das DNF-Update entfällt"* ]]
+    not_called "sudo dnf upgrade -y"
+}
+
+@test "Vorabprüfung: Paketquellen beim erneuten Versuch erreichbar, das Update läuft normal" {
+    write_dnf_preview_dns_failure
+    # Während der Wartezeit kommt die Verbindung zurück
+    mock_sleep "printf 'Upgrading:\\n foo x86_64 2.0-1.fc45 updates 1.0 MiB\\nOperation aborted.\\n' > '$MOCK_DNF_PREVIEW_OUTPUT'"
+    run_script
+    [ "$status" -eq 0 ]
+    called "sleep 10"
+    not_called "sleep 30"
+    [[ "$output" == *"Paketquellen beim 2. Versuch erreicht."* ]]
+    [[ "$output" == *"Vorabprüfung ohne kritische Befunde"* ]]
+    called "sudo dnf upgrade -y"
+}
+
+@test "Vorabprüfung: Verbindungsfehler ohne DNS-Bezug werden als fehlende Verbindung gemeldet" {
+    write_dnf_preview_dns_failure
+    printf '%s\n' '>>> Curl error (28): Timeout was reached for https://download.copr.fedorainfracloud.org/results/x/y/repodata/repomd.xml [Connection timed out after 30000 milliseconds]' \
+        >> "$MOCK_DNF_PREVIEW_OUTPUT"
+    mock_sleep
+    run_script
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"Paketquellen nicht erreichbar (keine Verbindung)"* ]]
+    [[ "$output" == *"Die Paketquellen waren nicht erreichbar (keine Verbindung zu: mirrors.fedoraproject.org"* ]]
+}
+
 @test "Vorabprüfung: Abbruch durch --assumeno ohne Befunde ist kein Fehler" {
     export MOCK_DNF_PREVIEW_OUTPUT="$BATS_TEST_TMPDIR/dnf-preview.txt"
     export MOCK_DNF_PREVIEW_RC=1
