@@ -95,7 +95,8 @@ Exit-Codes:
   1                Ungültiger Aufruf, ungeeignete Umgebung (kein Fedora,
                    Start als root) oder Teilfehler (von DNF übersprungene
                    Pakete, fehlgeschlagenes oder nach kritischen Befunden
-                   nicht ausgeführtes DNF-Update, Flatpak/Snap/Firmware,
+                   nicht ausgeführtes DNF-Update, nicht erreichbare
+                   Paketquellen, Flatpak/Snap/Firmware,
                    installierter Kernel ohne Einrichtung in /boot).
   sonstige         Abbruch durch einen fehlgeschlagenen Befehl.
 EOF
@@ -168,7 +169,7 @@ if [[ "${EUID:-}" -eq 0 ]]; then
 fi
 
 # Abhängigkeiten prüfen
-required_commands=(sudo dnf rpm uname sort date tee mktemp rm)
+required_commands=(sudo dnf rpm uname sort date tee mktemp rm sleep)
 for cmd in "${required_commands[@]}"; do
     if ! command -v "$cmd" &>/dev/null; then
         error "Erforderlicher Befehl fehlt: $cmd"
@@ -392,17 +393,88 @@ is_critical_package() {
     return 1
 }
 
+# Erkennt in der Ausgabe eines fehlgeschlagenen DNF-Laufs, dass Paketquellen nicht erreichbar waren (kein Netz, DNS
+# gestört, Server antwortet nicht). DNF meldet das über die Fehler von libcurl ("Curl error (6): Could not resolve
+# hostname for https://...", dnf4: "Couldn't resolve host name"). Ergebnis: DNF_NET_HOSTS (betroffene Server) und
+# DNF_NET_KIND ("dns", wenn nur die Namensauflösung scheiterte, sonst "connect"). Rückgabe 0 = Netzwerkfehler gefunden.
+# Aufruf: detect_dnf_network_failure <Datei mit der DNF-Ausgabe>
+DNF_NET_HOSTS=()
+DNF_NET_KIND=""
+detect_dnf_network_failure() {
+    local file=$1 line host only_dns="true"
+    local -A seen=()
+    local curl_re='Curl error \(([0-9]+)\)'
+    local host_re='https?://([^/:?[:space:]]+)'
+    DNF_NET_HOSTS=()
+    DNF_NET_KIND=""
+    while IFS= read -r line || [[ -n "$line" ]]; do
+        [[ "$line" == *"Curl error ("* ]] || continue
+        strip_ansi line
+        [[ "$line" =~ $curl_re ]] || continue
+        # Code 6: Name nicht auflösbar; 5: Name des Proxys nicht auflösbar
+        [[ "${BASH_REMATCH[1]}" == 6 || "${BASH_REMATCH[1]}" == 5 ]] || only_dns="false"
+        if [[ "$line" =~ $host_re ]]; then
+            host=${BASH_REMATCH[1]}
+            [[ -n "${seen[$host]:-}" ]] || { seen[$host]=1; DNF_NET_HOSTS+=("$host"); }
+        fi
+    done < "$file"
+    [[ ${#seen[@]} -gt 0 ]] || return 1
+    if [[ "$only_dns" == "true" ]]; then DNF_NET_KIND="dns"; else DNF_NET_KIND="connect"; fi
+    return 0
+}
+
+# Beschreibt einen Netzwerkfehler aus detect_dnf_network_failure in einem Satz (ohne Punkt am Ende)
+describe_dnf_network_failure() {
+    local hosts
+    if (( ${#DNF_NET_HOSTS[@]} > 4 )); then
+        hosts="$(join_list "${DNF_NET_HOSTS[@]:0:4}") und $(( ${#DNF_NET_HOSTS[@]} - 4 )) weitere"
+    else
+        hosts=$(join_list "${DNF_NET_HOSTS[@]}")
+    fi
+    if [[ "$DNF_NET_KIND" == "dns" ]]; then
+        printf 'Die Paketquellen waren nicht erreichbar, die Namensauflösung (DNS) ist fehlgeschlagen für: %s' "$hosts"
+    else
+        printf 'Die Paketquellen waren nicht erreichbar (keine Verbindung zu: %s)' "$hosts"
+    fi
+}
+
+# Wartezeiten in Sekunden vor erneuten Versuchen der Vorabprüfung, wenn die Paketquellen nicht erreichbar sind.
+# Kurze Störungen (z.B. DNS direkt nach dem Aufwachen oder einem WLAN-Wechsel) sind so oft schon vorbei.
+DNF_NET_RETRY_DELAYS=(10 30)
+
 # Vorabprüfung: Spielt die Transaktion mit '--assumeno' durch (DNF löst alles auf, ändert aber nichts) und
 # sammelt kritische Befunde in DNF_CRITICAL. Die Ausgabe wird auf Englisch erzeugt (LC_ALL=C), damit die
 # Auswertung nicht von der Sprache abhängt.
+# Scheitert sie, weil Paketquellen nicht erreichbar sind, wird sie nach kurzem Warten wiederholt (DNF_NET_RETRY_DELAYS).
+# Bleibt es dabei, ist das kein kritischer Befund (es gäbe ohnehin nichts zu installieren), sondern
+# DNF_NETWORK_FAILED=true: Das DNF-Update entfällt ohne Rückfrage.
 DNF_CRITICAL=()
 DNF_PREVIEW_FILE=""
+DNF_NETWORK_FAILED="false"
 dnf_preflight() {
-    local rc=0 name preview
+    local rc=0 name preview attempt=0 kind_text
     local -a critical_skipped=() removed=() downgraded=()
     DNF_PREVIEW_FILE=$(mktemp)
-    run_step sudo env LC_ALL=C dnf upgrade --refresh --assumeno "${DNF_EXCLUDE_OPTS[@]}" "${DNF_COLOR_OPTS[@]}" > "$DNF_PREVIEW_FILE" 2>&1 || rc=$?
+    while true; do
+        rc=0
+        run_step sudo env LC_ALL=C dnf upgrade --refresh --assumeno "${DNF_EXCLUDE_OPTS[@]}" "${DNF_COLOR_OPTS[@]}" > "$DNF_PREVIEW_FILE" 2>&1 || rc=$?
+        preview=$(<"$DNF_PREVIEW_FILE")
+        strip_ansi preview
+        # '--assumeno' bricht eine anstehende Transaktion mit Code 1 ab ("Operation aborted"); das ist kein Fehler
+        if (( rc == 0 )) || [[ "${preview,,}" == *"operation aborted"* ]] || ! detect_dnf_network_failure "$DNF_PREVIEW_FILE"; then
+            break
+        fi
+        if (( attempt >= ${#DNF_NET_RETRY_DELAYS[@]} )); then
+            DNF_NETWORK_FAILED="true"
+            return 0
+        fi
+        if [[ "$DNF_NET_KIND" == "dns" ]]; then kind_text="Namensauflösung fehlgeschlagen"; else kind_text="keine Verbindung"; fi
+        warning "Paketquellen nicht erreichbar ($kind_text). Neuer Versuch in ${DNF_NET_RETRY_DELAYS[$attempt]} s (Versuch $(( attempt + 2 )) von $(( ${#DNF_NET_RETRY_DELAYS[@]} + 1 )))..."
+        sleep "${DNF_NET_RETRY_DELAYS[$attempt]}"
+        attempt=$(( attempt + 1 ))
+    done
     [[ "$DRY_RUN" == "true" ]] && cat "$DNF_PREVIEW_FILE"
+    (( attempt == 0 )) || success "Paketquellen beim $(( attempt + 1 )). Versuch erreicht."
 
     collect_dnf_skipped "$DNF_PREVIEW_FILE"
     for name in "${DNF_SKIPPED[@]}"; do
@@ -425,9 +497,6 @@ dnf_preflight() {
     if [[ ${#downgraded[@]} -gt 0 ]]; then
         DNF_CRITICAL+=("DNF würde Pakete auf eine ältere Version herabstufen: $(join_list "${downgraded[@]}").")
     fi
-    # '--assumeno' bricht eine anstehende Transaktion mit Code 1 ab ("Operation aborted"); das ist kein Fehler
-    preview=$(<"$DNF_PREVIEW_FILE")
-    strip_ansi preview
     if (( rc != 0 )) && [[ "${preview,,}" != *"operation aborted"* ]]; then
         DNF_CRITICAL+=("Die Vorabprüfung von DNF ist fehlgeschlagen (Code $rc), siehe Ausgabe oben.")
     fi
@@ -462,7 +531,13 @@ info "Prüfe die anstehende DNF-Transaktion (Vorabprüfung ohne Änderungen, lä
 dnf_preflight
 DNF_UPGRADE_SKIPPED="false"
 DNF_UPGRADE_RC=0
-if [[ ${#DNF_CRITICAL[@]} -gt 0 ]]; then
+if [[ "$DNF_NETWORK_FAILED" == "true" ]]; then
+    # Kein Risiko für das System, nur keine Verbindung: keine Rückfrage, auch --yes ändert daran nichts
+    # (ohne Paketquellen gibt es nichts zu installieren). Die lange Liste der Curl-Fehler bleibt ausgeblendet.
+    warning "$(describe_dnf_network_failure). Das DNF-Update entfällt, am System wurde nichts verändert."
+    DNF_UPGRADE_SKIPPED="true"
+    UPDATE_WARNINGS+=("DNF-Paketquellen nicht erreichbar")
+elif [[ ${#DNF_CRITICAL[@]} -gt 0 ]]; then
     # Die Vorschau von DNF zeigen, damit die Befunde nachvollziehbar sind
     cat "$DNF_PREVIEW_FILE"
     if ! confirm_dnf_upgrade; then
@@ -880,7 +955,11 @@ for broken in "${KERNEL_BOOT_BROKEN[@]}"; do
     fi
 done
 
-if [[ "$DNF_UPGRADE_SKIPPED" == "true" ]]; then
+if [[ "$DNF_NETWORK_FAILED" == "true" ]]; then
+    warning "Das DNF-Update wurde nicht ausgeführt: $(describe_dnf_network_failure)."
+    printf '%b  Ursache: Netzwerk- bzw. DNS-Störung, auch nach %s weiteren Versuchen (kein Befund am System). Abhilfe: Verbindung prüfen, z.B. mit getent hosts %s, und das Skript erneut starten.%b\n' \
+        "$YELLOW" "${#DNF_NET_RETRY_DELAYS[@]}" "${DNF_NET_HOSTS[0]}" "$RESET"
+elif [[ "$DNF_UPGRADE_SKIPPED" == "true" ]]; then
     warning "Das DNF-Update wurde wegen kritischer Befunde der Vorabprüfung nicht ausgeführt. Details stehen oben."
 fi
 
